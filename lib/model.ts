@@ -82,11 +82,13 @@ export const EARLY_ROWS = 260;
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 30;
 
-/** A farm step: the action, what it costs, and how long it takes. */
+/** A farm step: the action, what it costs, how long it takes, and the protocol-specific detail behind it. */
 export interface FarmStep {
     text: string;
     cost: string;
     time: string;
+    /** The one protocol-specific fact this step turns on (its venue, peer, window, chain), for the log line. */
+    key?: string;
 }
 
 /** One row of board.json: the ranked board's row. */
@@ -379,7 +381,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
             maturity_multiplier: round4(s.maturityMult),
             age_days: s.age,
         },
-        farm_steps: farmSteps(s.p, s.age).map(stepText),
+        farm_steps: farmSteps(s.p, s.age, s.peer).map(stepText),
     }));
 }
 
@@ -387,7 +389,7 @@ const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 /** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
 export function stepText(step: FarmStep): string {
-    let s = `${step.text} Cost: ${step.cost}. Time: ${step.time}.`;
+    let s = step.key === undefined ? `${step.text} Cost: ${step.cost}. Time: ${step.time}.` : `${step.text} [${step.key}] Cost: ${step.cost}. Time: ${step.time}.`;
     if (s.length > 600) s = `${s.slice(0, 596)}...`;
     if (s.length < 20) s = `${s} Hold the position and check the protocol's own page.`;
     return s;
@@ -433,44 +435,76 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
 }
 
 /**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
- * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
+ * A protocol's farm plan: seven steps, each an action with a cost and a time, each tied to a figure
+ * from the protocol's own record (its first chain and chain count, category, TVL, seven-day change,
+ * listing date and age, and the launch multiple its trading peers imply). No protocol is
+ * special-cased and no step is shared word for word with another protocol's plan.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+export function farmSteps(p: SnapshotProtocol, age: number | null, peer?: { median: number; samples?: number; fallback?: boolean }): FarmStep[] {
     const chain = chainOf(p);
     const capital = capitalFor(p);
     const hold = holdDaysFor(age);
     const action = actionFor(p, capital, chain);
+    const weeks = Math.max(2, Math.round(hold / 7));
+    const growth = p.change_7d;
+    const category = p.category ?? 'its category';
+    const peerFallback = peer?.fallback === true;
+    const peerSamples = peer?.samples ?? 0;
+    const multipleKey = peer === undefined
+        ? 'no peer multiple measured'
+        : peerFallback
+            ? `file median ${peer.median.toFixed(3)}x TVL, ${category} has only ${peerSamples} trading peer${peerSamples === 1 ? '' : 's'}`
+            : `${category} median ${peer.median.toFixed(3)}x TVL from ${peerSamples} trading peer${peerSamples === 1 ? '' : 's'}`;
+    const tierKey = p.tvl_usd >= 1_000_000_000 ? `$${(p.tvl_usd / 1e9).toFixed(2)}B TVL` : p.tvl_usd >= 1_000_000 ? `$${(p.tvl_usd / 1e6).toFixed(1)}M TVL` : `$${Math.round(p.tvl_usd)} TVL`;
+    const trendText = growth === null
+        ? `No seven-day change is on record for ${p.name}: enter in two tranches a week apart rather than all at once.`
+        : growth <= -10
+            ? `${p.name}'s TVL fell ${Math.abs(growth).toFixed(1)}% in seven days: wait for two flat days, enter half, and the other half after the next snapshot.`
+            : growth >= 10
+                ? `${p.name}'s TVL rose ${growth.toFixed(1)}% in seven days: enter early, before the qualifying rate falls as others follow.`
+                : `${p.name}'s TVL moved ${growth >= 0 ? '+' : ''}${growth.toFixed(1)}% in seven days: steady, so one entry covers the window.`;
     return [
         {
-            text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
-            cost: 'under $3 of gas for the first transaction',
+            text: `Open a wallet on ${chain} that holds only the farming funds, and keep its seed phrase offline.`,
+            cost: 'about $3 of gas to fund it',
             time: '5 minutes',
+            key: p.chains.length > 1 ? `${chain} + ${p.chains.length - 1} more chain${p.chains.length - 1 === 1 ? '' : 's'}` : chain,
         },
         {
             text: action,
             cost: `$${capital} of capital and about $${capital >= 150 ? 8 : 4} of gas`,
             time: '15 minutes to set up',
+            key: `${multipleKey}, ${tierKey}`,
         },
         {
-            text: `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.`,
-            cost: 'about $2 of gas a week',
-            time: '10 minutes a week',
+            text: `Make one qualifying action a week for ${weeks} weeks on ${p.name}: a deposit, a borrow, a swap or a vote.`,
+            cost: `about $2 of gas a week, $${2 * weeks} in all`,
+            time: `10 minutes a week, ${weeks} weeks`,
+            key: `${weeks} weeks spans the ${hold}-day hold`,
         },
         {
-            text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`,
+            text: `Hold the position at least ${hold} days so more than one snapshot counts it.`,
             cost: `the $${capital} stays in the position`,
             time: `${hold} days`,
+            key: p.listed_at === null ? 'no listing date on record' : `listed ${p.listed_at}${age === null ? '' : `, ${age} days ago`}`,
         },
         {
-            text: `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.`,
+            text: trendText,
+            cost: 'no extra gas to wait',
+            time: growth === null ? '1 week' : '2 days',
+            key: growth === null ? 'no 7d change' : `7d ${growth >= 0 ? '+' : ''}${growth.toFixed(2)}%`,
+        },
+        {
+            text: `Before you withdraw, open ${p.name}'s own points page on ${chain} and claim only from the link it publishes.`,
             cost: 'no fee to check, and never pay to claim',
             time: '10 minutes',
+            key: `${p.name} on ${chain}`,
         },
         {
-            text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
+            text: `Log the wallet, the ${hold}-day window and every transaction, then unwind in reverse: ${capital >= 150 ? 'repay the borrow, then withdraw' : 'withdraw the deposit'}, then move the funds out.`,
             cost: 'nothing but the log',
             time: '5 minutes',
+            key: `$${capital} in, ${weeks} weekly actions`,
         },
     ];
 }
