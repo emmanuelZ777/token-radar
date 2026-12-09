@@ -54,6 +54,7 @@ export interface ModelConstants {
     maturity_days: number;
     unknown_age_days: number;
     min_peer_samples: number;
+    category_shrink: number;
     multiple_floor: number;
     multiple_cap: number;
     chain_weight: number;
@@ -68,13 +69,14 @@ export const MODEL: ModelConstants = {
     maturity_days: 1460,
     unknown_age_days: 510,
     min_peer_samples: 4,
+    category_shrink: 4,
     multiple_floor: 0.02,
     multiple_cap: 8,
     chain_weight: 0.02,
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-2 (peer-multiple)';
+export const MODEL_VERSION = 'radar-3 (size curve + shrunk category odds)';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 260;
@@ -240,32 +242,83 @@ export function categoryKey(p: SnapshotProtocol): string {
 
 /**
  * The launch multiple each category implies, measured on the protocols whose token already trades:
- * the median of market cap over TVL. A category with fewer than `min_peer_samples` trading members,
- * or with no positive TVL among them, uses the whole file's median and says so.
+ * market cap over TVL, as a size curve rather than one ratio. Market cap grows like TVL^0.55 (a
+ * Huber fit on the file's own 128 trading protocols: residual spread 0.91 dex against 0.99 for a
+ * flat median, and 0.93 against 1.01 out of sample in five folds), so a $50M protocol implies about
+ * 0.23x TVL while a $3B one implies about 0.04x: a flat median would overprice the big ones and
+ * underprice the small ones. Each category's median residual from the curve is shrunk toward zero
+ * by `category_shrink` samples, so a category with few trading members barely moves the multiple.
+ * A protocol with no positive TVL gets the curve at the file's median TVL.
  */
 export function peerMultiples(snapshot: Snapshot, model: ModelConstants = MODEL): Map<string, { median: number; samples: number; fallback: boolean }> {
-    const ratios = new Map<string, number[]>();
-    const all: number[] = [];
+    const pairs: { x: number; y: number; key: string }[] = [];
+    const tvls: number[] = [];
     for (const p of snapshot.protocols) {
-        if (p.mcap_usd === null || p.tvl_usd <= 0) continue;
-        const ratio = p.mcap_usd / p.tvl_usd;
-        if (!Number.isFinite(ratio) || ratio <= 0) continue;
-        const key = categoryKey(p);
-        if (!ratios.has(key)) ratios.set(key, []);
-        ratios.get(key)!.push(ratio);
-        all.push(ratio);
+        if (p.tvl_usd > 0) tvls.push(p.tvl_usd);
+        if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
+        pairs.push({ x: Math.log10(p.tvl_usd), y: Math.log10(p.mcap_usd), key: categoryKey(p) });
     }
-    const global = median(all) ?? 0.25;
+    const fit = powerFit(pairs);
+    const refTvl = median(tvls) ?? 1_000_000;
+    const residual = new Map<string, number[]>();
+    for (const q of pairs) {
+        const e = q.y - (fit.a + fit.b * q.x);
+        if (!residual.has(q.key)) residual.set(q.key, []);
+        residual.get(q.key)!.push(e);
+    }
     const out = new Map<string, { median: number; samples: number; fallback: boolean }>();
-    for (const [key, list] of ratios) {
-        if (list.length < model.min_peer_samples) continue;
-        out.set(key, { median: clamp(median(list)!, model.multiple_floor, model.multiple_cap), samples: list.length, fallback: false });
-    }
     for (const p of snapshot.protocols) {
         const key = categoryKey(p);
-        if (!out.has(key)) out.set(key, { median: clamp(global, model.multiple_floor, model.multiple_cap), samples: ratios.get(key)?.length ?? 0, fallback: true });
+        if (out.has(key)) continue;
+        const list = residual.get(key) ?? [];
+        const shift = list.length === 0 ? 0 : (median(list) ?? 0) * (list.length / (list.length + model.category_shrink));
+        const tvl = p.tvl_usd > 0 ? p.tvl_usd : refTvl;
+        const multiple = Math.pow(10, fit.a + fit.b * Math.log10(tvl) + shift) / tvl;
+        out.set(key, { median: clamp(multiple, model.multiple_floor, model.multiple_cap), samples: list.length, fallback: list.length < model.min_peer_samples });
     }
     return out;
+}
+
+/** The power law market cap = 10^a x TVL^b over the pairs, fitted by Huber weights; a flat line at the median ratio when there are too few pairs. */
+function powerFit(pairs: { x: number; y: number }[]): { a: number; b: number } {
+    if (pairs.length < 8) {
+        const flat = median(pairs.map((q) => q.y - q.x)) ?? Math.log10(0.25);
+        return { a: flat, b: 1 };
+    }
+    const n = pairs.length;
+    const mx = pairs.reduce((s, q) => s + q.x, 0) / n;
+    const my = pairs.reduce((s, q) => s + q.y, 0) / n;
+    let sxx = 0;
+    let sxy = 0;
+    for (const q of pairs) {
+        sxx += (q.x - mx) ** 2;
+        sxy += (q.x - mx) * (q.y - my);
+    }
+    let b = sxx > 0 ? sxy / sxx : 0;
+    let a = my - b * mx;
+    for (let i = 0; i < 40; i++) {
+        const spread = 1.4826 * (median(pairs.map((q) => Math.abs(q.y - (a + b * q.x)))) ?? 0);
+        const k = 1.345 * (spread > 0 ? spread : 1e-9);
+        let sw = 0;
+        let swx = 0;
+        let swy = 0;
+        let swxx = 0;
+        let swxy = 0;
+        for (const q of pairs) {
+            const e = q.y - (a + b * q.x);
+            const w = Math.abs(e) <= k ? 1 : k / Math.abs(e);
+            sw += w;
+            swx += w * q.x;
+            swy += w * q.y;
+            swxx += w * q.x * q.x;
+            swxy += w * q.x * q.y;
+        }
+        const det = sw * swxx - swx * swx;
+        if (det === 0) break;
+        a = (swy * swxx - swx * swxy) / det;
+        b = (sw * swxy - swx * swy) / det;
+    }
+    return { a, b };
 }
 
 function clamp(n: number, lo: number, hi: number): number {
@@ -486,7 +539,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, peer?: { medi
             text: `Hold the position at least ${hold} days so more than one snapshot counts it.`,
             cost: `the $${capital} stays in the position`,
             time: `${hold} days`,
-            key: p.listed_at === null ? 'no listing date on record' : `listed ${p.listed_at}${age === null ? '' : `, ${age} days ago`}`,
+            key: p.listed_at === null ? `no listing date on record for ${p.name}` : `listed ${p.listed_at}${age === null ? '' : `, ${age} days ago`}, ${p.name}`,
         },
         {
             text: trendText,

@@ -33,8 +33,7 @@
     }
     function fmtAge(days) {
         if (days === null || days === undefined) return 'unknown';
-        if (days >= 730) return (days / 365).toFixed(1) + 'y';
-        if (days >= 60) return Math.round(days / 30) + 'mo';
+        if (days >= 60) return Math.round(days / 30) + 'mo (' + Math.round(days) + 'd)';
         return Math.max(0, Math.round(days)) + 'd';
     }
     function fmtMult(n) {
@@ -325,7 +324,7 @@
                 el('h2', { id: 'model-title', text: 'How implied value is computed' }),
                 el('span', { class: 'badge num', text: DATA.model_version })
             ),
-            el('p', { class: 'sub', text: 'A launch multiple is measured, not assumed: among the protocols of a category whose token already trades, the median of market cap over TVL is what a launched token of that kind is worth per dollar of TVL. A category with fewer than ' + m.min_peer_samples + ' trading members uses the whole file\u2019s median.' }),
+            el('p', { class: 'sub', text: 'A launch multiple is measured, not assumed: on the protocols whose token already trades, market cap follows a size curve, mcap \u2248 10^a \u00d7 TVL^b (b \u2248 0.55: a $50M protocol implies about a fifth of its TVL, a $3B one about a twentieth). Each category\u2019s median distance from that curve is then shrunk toward zero by ' + m.category_shrink + ' samples, so a category with few trading members barely moves its multiple. A multiple is capped at ' + m.multiple_cap + 'x and floored at ' + m.multiple_floor + 'x.' }),
             el('div', { class: 'formula num' },
                 'implied = round( tvl_usd × multiple × (1 + min(chains, 5) × ' + m.chain_weight + ') × (1 + clamp(7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 × ' + m.growth_weight + ') × (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' × ' + m.maturity_range + ') )'
             ),
@@ -402,7 +401,7 @@
                 el('div', { class: 'equation' },
                     eqRow('TVL', fmtUsd(row.tvl_usd)),
                     eqRow('Seven-day growth', fmtPct(row.change_7d), row.change_7d === null ? 'none on record' : 'clamped to ' + fmtPct(Math.min(m.growth_cap, Math.max(m.growth_floor, row.change_7d)))),
-                    eqRow('Launch multiple', fmtMult(row.base_multiple), row.peer_fallback ? 'file median' : row.peer_samples + ' trading peers'),
+                    eqRow('Launch multiple', fmtMult(row.base_multiple), row.peer_fallback ? 'size curve, few peers' : 'size curve + ' + row.peer_samples + ' peers'),
                     eqRow('Growth multiplier', fmtMult(row.growth_multiplier)),
                     eqRow('Maturity multiplier', fmtMult(row.maturity_multiplier), row.age_days === null ? 'age unknown' : fmtAge(row.age_days) + ' listed'),
                     eqRow('Implied value', fmtUsd(row.implied_value_usd), 'tvl × multiple × growth × maturity')
